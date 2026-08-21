@@ -1,12 +1,9 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpAgent } from "agents/mcp";
-import { Octokit } from "octokit";
 import { z } from "zod";
 import { GitHubHandler } from "./github-handler";
 
-// Context from the auth process, encrypted & stored in the auth token
-// and provided to the DurableMCP as this.props
 type Props = {
 	login: string;
 	name: string;
@@ -14,77 +11,211 @@ type Props = {
 	accessToken: string;
 };
 
-const ALLOWED_USERNAMES = new Set<string>([
-	// Add GitHub usernames of users who should have access to the image generation tool
-	// For example: 'yourusername', 'coworkerusername'
-]);
+type UniScribeEnv = Env & {
+	UNISCRIBE_API_KEY: string;
+};
 
-export class MyMCP extends McpAgent<Env, Record<string, never>, Props> {
+type UniScribeEnvelope = {
+	success?: boolean;
+	data?: unknown;
+	error?: {
+		code?: string;
+		message?: string;
+	};
+};
+
+const ALLOWED_USERNAMES = new Set(["vorticmateja"]);
+const UNISCRIBE_BASE_URL = "https://api.uniscribe.co/api/v1";
+
+function asToolText(value: unknown) {
+	return {
+		content: [
+			{
+				text: JSON.stringify(value, null, 2),
+				type: "text" as const,
+			},
+		],
+	};
+}
+
+export class MyMCP extends McpAgent<
+	UniScribeEnv,
+	Record<string, never>,
+	Props
+> {
 	server = new McpServer({
-		name: "Github OAuth Proxy Demo",
+		name: "UniScribe zapisnici",
 		version: "1.0.0",
 	});
 
-	async init() {
-		// Hello, world!
-		this.server.tool(
-			"add",
-			"Add two numbers the way only MCP can",
-			{ a: z.number(), b: z.number() },
-			async ({ a, b }) => ({
-				content: [{ text: String(a + b), type: "text" }],
-			}),
-		);
+	private async getFromUniScribe(
+		path: string,
+		params?: URLSearchParams,
+	): Promise<unknown> {
+		const apiKey = this.env.UNISCRIBE_API_KEY?.trim();
 
-		// Use the upstream access token to facilitate tools
+		if (!apiKey) {
+			throw new Error(
+				"UniScribe API ključ nije podešen u Cloudflare Secrets.",
+			);
+		}
+
+		const url = new URL(`${UNISCRIBE_BASE_URL}${path}`);
+
+		if (params) {
+			url.search = params.toString();
+		}
+
+		const response = await fetch(url, {
+			headers: {
+				Accept: "application/json",
+				"X-API-Key": apiKey,
+			},
+			signal: AbortSignal.timeout(30_000),
+		});
+
+		if (!response.ok) {
+			throw new Error(
+				`UniScribe API je vratio HTTP ${response.status}.`,
+			);
+		}
+
+		const payload = (await response.json()) as UniScribeEnvelope;
+
+		if (payload.success === false) {
+			const code = payload.error?.code
+				? ` (${payload.error.code})`
+				: "";
+
+			throw new Error(
+				`UniScribe API greška${code}: ${
+					payload.error?.message ?? "nepoznata greška"
+				}`,
+			);
+		}
+
+		return payload.data ?? payload;
+	}
+
+	async init() {
+		if (!this.props || !ALLOWED_USERNAMES.has(this.props.login)) {
+			this.server.tool(
+				"access_denied",
+				"Objašnjava da prijavljeni GitHub korisnik nema pristup UniScribe podacima.",
+				{},
+				async () =>
+					asToolText({
+						error:
+							"Pristup nije dozvoljen za ovaj GitHub nalog.",
+					}),
+			);
+
+			return;
+		}
+
 		this.server.tool(
-			"userInfoOctokit",
-			"Get user info from GitHub, via Octokit",
-			{},
-			async () => {
-				const octokit = new Octokit({ auth: this.props!.accessToken });
-				return {
-					content: [
-						{
-							text: JSON.stringify(await octokit.rest.users.getAuthenticated()),
-							type: "text",
-						},
-					],
-				};
+			"list_transcriptions",
+			"Pronalazi UniScribe transkripcije, od najnovijih. Koristi za pronalaženje današnjeg ili poslednjeg sastanka.",
+			{
+				cursor: z
+					.union([z.string(), z.number()])
+					.optional(),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(20)
+					.default(10),
+			},
+			async ({ cursor, limit }) => {
+				try {
+					const params = new URLSearchParams({
+						limit: String(limit),
+					});
+
+					if (cursor !== undefined) {
+						params.set("cursor", String(cursor));
+					}
+
+					return asToolText(
+						await this.getFromUniScribe(
+							"/transcriptions",
+							params,
+						),
+					);
+				} catch (error) {
+					return {
+						...asToolText({
+							error:
+								error instanceof Error
+									? error.message
+									: "Nepoznata greška.",
+						}),
+						isError: true,
+					};
+				}
 			},
 		);
 
-		// Dynamically add tools based on the user's login. In this case, I want to limit
-		// access to my Image Generation tool to just me
-		if (ALLOWED_USERNAMES.has(this.props!.login)) {
-			this.server.tool(
-				"generateImage",
-				"Generate an image using the `flux-1-schnell` model. Works best with 8 steps.",
-				{
-					prompt: z
-						.string()
-						.describe("A text description of the image you want to generate."),
-					steps: z
-						.number()
-						.min(4)
-						.max(8)
-						.default(4)
-						.describe(
-							"The number of diffusion steps; higher values can improve quality but take longer. Must be between 4 and 8, inclusive.",
+		this.server.tool(
+			"get_transcription",
+			"Preuzima kompletan UniScribe transkript, sažetak, outline i segmente za jednu transkripciju.",
+			{
+				id: z
+					.string()
+					.min(1)
+					.describe("ID UniScribe transkripcije"),
+			},
+			async ({ id }) => {
+				try {
+					return asToolText(
+						await this.getFromUniScribe(
+							`/transcriptions/${encodeURIComponent(id)}`,
 						),
-				},
-				async ({ prompt, steps }) => {
-					const response = await this.env.AI.run("@cf/black-forest-labs/flux-1-schnell", {
-						prompt,
-						steps,
-					});
-
+					);
+				} catch (error) {
 					return {
-						content: [{ data: response.image!, mimeType: "image/jpeg", type: "image" }],
+						...asToolText({
+							error:
+								error instanceof Error
+									? error.message
+									: "Nepoznata greška.",
+						}),
+						isError: true,
 					};
-				},
-			);
-		}
+				}
+			},
+		);
+
+		this.server.tool(
+			"get_transcription_status",
+			"Proverava da li je UniScribe transkripcija završena, još se obrađuje ili je neuspešna.",
+			{
+				id: z
+					.string()
+					.min(1)
+					.describe("ID UniScribe transkripcije"),
+			},
+			async ({ id }) => {
+				try {
+					return asToolText(
+						await this.getFromUniScribe(
+							`/transcriptions/${encodeURIComponent(id)}/status`,
+						),
+					);
+				} catch (error) {
+					return {
+						...asToolText({
+							error:
+								error instanceof Error
+									? error.message
+									: "Nepoznata greška.",
+						}),
+						isError: true,
+					};
+				}
+			},
+		);
 	}
 }
 
